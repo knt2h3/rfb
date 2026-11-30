@@ -42,6 +42,37 @@ pub enum ProtocolError {
 
     #[error("decompression error: {0}")]
     Decompress(String),
+
+    #[error("the server declared a {what} of {len} bytes, over the {max} byte limit")]
+    TooLarge {
+        what: &'static str,
+        len: u64,
+        max: u64,
+    },
+
+    #[error("the server uses a colour map, which this client does not support")]
+    ColorMapUnsupported,
+}
+
+/// The largest pixel payload one rectangle may declare: 64 MiB, a 4096x4096
+/// desktop at 4 bytes a pixel. Every length below comes from the peer and
+/// sizes an allocation, so each is checked before the buffer is made.
+pub const MAX_RECT_BYTES: usize = 64 * 1024 * 1024;
+
+/// The longest text the peer may send: a desktop name, a refusal reason, a
+/// clipboard.
+pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
+
+/// A zeroed buffer of the `len` the peer declared, or `TooLarge`.
+pub fn bounded_buf(what: &'static str, len: u64, max: usize) -> Result<Vec<u8>, ProtocolError> {
+    if len > max as u64 {
+        return Err(ProtocolError::TooLarge {
+            what,
+            len,
+            max: max as u64,
+        });
+    }
+    Ok(vec![0u8; len as usize])
 }
 
 pub trait ReadMessage {
@@ -202,7 +233,7 @@ impl ReadMessage for SecurityResult {
                 0 => Ok(SecurityResult::Success),
                 _ => {
                     let len = stream.read_u32().await?;
-                    let mut buf = vec![0u8; len as usize];
+                    let mut buf = bounded_buf("refusal reason", len.into(), MAX_TEXT_BYTES)?;
                     stream.read_exact(&mut buf).await?;
                     let s = String::from_utf8(buf).map_err(|_| ProtocolError::InvalidTextEncoding)?;
                     Ok(SecurityResult::Failure(s))
@@ -299,7 +330,7 @@ impl ReadMessage for ServerInit {
             let pixel_format = PixelFormat::read_from(stream).await?;
             
             let name_len = stream.read_u32().await?;
-            let mut name_bytes = vec![0u8; name_len as usize];
+            let mut name_bytes = bounded_buf("desktop name", name_len.into(), MAX_TEXT_BYTES)?;
             stream.read_exact(&mut name_bytes).await?;
             
             let name = String::from_utf8(name_bytes)
@@ -447,6 +478,7 @@ pub struct Rectangle {
 }
 
 /// A rectangle that has been encoded into a byte vector. Used on the client side.
+#[derive(Debug)]
 pub struct RectangleEncoded {
     pub position: Position,
     pub dimensions: Resolution,
@@ -818,8 +850,9 @@ impl ReadMessage for ColorSpecification {
             let tc_flag = stream.read_u8().await?;
             match tc_flag {
                 0 => {
-                    // ColorMap
-                    unimplemented!()
+                    // ColorMap. An error, not a panic: these bytes are the
+                    // peer's, and the client is linked into apps.
+                    Err(ProtocolError::ColorMapUnsupported)
                 }
                 _ => {
                     // ColorFormat

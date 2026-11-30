@@ -3,7 +3,7 @@ use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncReadExt};
 use futures::future::BoxFuture;
 use futures::FutureExt;
-use crate::{encodings::EncodingType, keysym::KeySym, rfb::{ClientInit, ClientMessage, FramebufferUpdateEncoded, FramebufferUpdateRequest, KeyEvent, MouseButtons, PixelFormat, PointerEvent, Position, ProtoVersion, ProtocolError, ReadMessage, RectangleEncoded, Resolution, Screen, SecurityResult, SecurityType, SecurityTypes, ServerInit, SetDesktopSize, WriteMessage}};
+use crate::{encodings::EncodingType, keysym::KeySym, rfb::{ClientInit, ClientMessage, FramebufferUpdateEncoded, FramebufferUpdateRequest, KeyEvent, MouseButtons, PixelFormat, PointerEvent, Position, ProtoVersion, ProtocolError, ReadMessage, bounded_buf, MAX_RECT_BYTES, MAX_TEXT_BYTES, RectangleEncoded, Resolution, Screen, SecurityResult, SecurityType, SecurityTypes, ServerInit, SetDesktopSize, WriteMessage}};
 
 /// Immutable state
 pub struct VncClientConfig {
@@ -62,6 +62,11 @@ where
 
     pub fn get_initial_resolution(&self) -> &Resolution {
         &self.server_init.initial_res
+    }
+
+    /// The desktop's name, as the server gave it.
+    pub fn get_name(&self) -> &str {
+        &self.server_init.name
     }
 
     pub fn get_pixel_format(&self) -> &PixelFormat {
@@ -177,7 +182,7 @@ impl ReadMessage for ServerMessage {
                     stream.read_exact(&mut padding).await?;
 
                     let length = stream.read_u32().await?;
-                    let mut text = vec![0_u8; length as usize];
+                    let mut text = bounded_buf("clipboard", length.into(), MAX_TEXT_BYTES)?;
                     stream.read_exact(&mut text).await?;
 
                     let cut_text = CutText { text };
@@ -220,7 +225,7 @@ where
                 let mut padding = [0_u8; 3];
                 self.conn.read_exact(&mut padding).await?;
                 let length = self.conn.read_u32().await?;
-                let mut text = vec![0_u8; length as usize];
+                let mut text = bounded_buf("clipboard", length.into(), MAX_TEXT_BYTES)?;
                 self.conn.read_exact(&mut text).await?;
                 Ok(ServerMessage::ServerCutText(CutText { text }))
             }
@@ -250,11 +255,11 @@ where
     let dimensions = Resolution { width, height };
     // The pixel format negotiated for this client is 32bpp (4 bytes/pixel); the Raw
     // path assumes the same.
-    let raw_len = width as usize * height as usize * 4;
+    let raw_len = width as u64 * height as u64 * 4;
 
     match encoding_type {
         EncodingType::Raw => {
-            let mut data = vec![0u8; raw_len];
+            let mut data = bounded_buf("rectangle", raw_len, MAX_RECT_BYTES)?;
             stream.read_exact(&mut data).await?;
             Ok(RectangleEncoded {
                 position,
@@ -265,10 +270,13 @@ where
         }
         EncodingType::Zlib => {
             // 4-byte length, then that many bytes fed into the persistent stream.
-            let len = stream.read_u32().await? as usize;
-            let mut compressed = vec![0u8; len];
+            let len = stream.read_u32().await?;
+            // Checked before the compressed bytes are read, so a rectangle too
+            // large to inflate costs nothing.
+            let out = bounded_buf("rectangle", raw_len, MAX_RECT_BYTES)?;
+            let mut compressed = bounded_buf("compressed rectangle", len.into(), MAX_RECT_BYTES)?;
             stream.read_exact(&mut compressed).await?;
-            let data = zlib_inflate(zlib, &compressed, raw_len)?;
+            let data = zlib_inflate(zlib, &compressed, out)?;
             // Normalize to Raw: `data` is now raw pixels, so the wasm/JS layers
             // treat compressed and uncompressed rectangles identically.
             Ok(RectangleEncoded {
@@ -290,7 +298,9 @@ where
                 data,
             })
         }
-        EncodingType::QemuExtendedKeyEvents => Ok(RectangleEncoded {
+        // No payload. For DesktopSizePseudo the rectangle's width and height
+        // are the desktop's new size (RFB 7.8.2).
+        EncodingType::QemuExtendedKeyEvents | EncodingType::DesktopSizePseudo => Ok(RectangleEncoded {
             position,
             dimensions,
             encoding_type,
@@ -313,16 +323,16 @@ where
     }
 }
 
-/// Inflate one Zlib rectangle into exactly `expected` raw bytes, advancing the
+/// Inflate one Zlib rectangle into `out`, filling it exactly, advancing the
 /// persistent zlib stream.
 fn zlib_inflate(
     zlib: &mut flate2::Decompress,
     mut input: &[u8],
-    expected: usize,
+    mut out: Vec<u8>,
 ) -> Result<Vec<u8>, ProtocolError> {
     use flate2::{FlushDecompress, Status};
 
-    let mut out = vec![0u8; expected];
+    let expected = out.len();
     let mut written = 0usize;
     while written < expected {
         let in_before = zlib.total_in();
@@ -369,6 +379,9 @@ pub enum HandshakeError {
         offer: SecurityTypes,
     },
 
+    #[error("the server refused the session: {0}")]
+    Refused(String),
+
     #[error(transparent)]
     Protocol(#[from] ProtocolError),
 }
@@ -389,9 +402,12 @@ async fn rfb_handshake(conn: &mut (impl AsyncRead + AsyncWrite + Unpin + Send), 
     let res = SecurityResult::read_from(conn).await?;
 
     info!("Rx: SecurityResult={:?}", res);
-    assert!(matches!(res, SecurityResult::Success));
-
-    Ok(())
+    // An error, not a panic: this client is linked into apps, and the answer
+    // is the peer's to give.
+    match res {
+        SecurityResult::Success => Ok(()),
+        SecurityResult::Failure(reason) => Err(HandshakeError::Refused(reason)),
+    }
 }
 
 async fn rfb_init(conn: &mut (impl AsyncRead + AsyncWrite + Unpin + Send), config: &VncClientConfig) -> Result<ServerInit, ProtocolError> {
@@ -477,5 +493,65 @@ mod tests {
         let rect2 = read_rectangle(&mut r2, &mut zlib).await.unwrap();
         assert_eq!(rect2.position.x, 8);
         assert_eq!(rect2.data, pixels2);
+    }
+
+    fn rect_header(x: u16, y: u16, w: u16, h: u16, encoding: i32) -> Vec<u8> {
+        let mut wire = Vec::new();
+        for v in [x, y, w, h] {
+            wire.extend_from_slice(&v.to_be_bytes());
+        }
+        wire.extend_from_slice(&encoding.to_be_bytes());
+        wire
+    }
+
+    // A rectangle's size is the server's claim. One too large to hold is an
+    // error before any buffer is made, never an allocation.
+    #[tokio::test]
+    async fn an_oversized_rectangle_is_refused_before_it_is_allocated() {
+        for encoding in [0, 6] {
+            let mut wire = rect_header(0, 0, u16::MAX, u16::MAX, encoding);
+            wire.extend_from_slice(&16u32.to_be_bytes());
+            let mut r: &[u8] = &wire;
+            let mut zlib = flate2::Decompress::new(true);
+            let err = read_rectangle(&mut r, &mut zlib).await.unwrap_err();
+            assert!(matches!(err, ProtocolError::TooLarge { .. }), "{err}");
+        }
+    }
+
+    // The older DesktopSize pseudo-encoding carries no bytes: the rectangle's
+    // own width and height are the new desktop size.
+    #[tokio::test]
+    async fn desktop_size_pseudo_rectangle_has_no_payload() {
+        let wire = rect_header(0, 0, 1024, 768, -223);
+        let mut r: &[u8] = &wire;
+        let mut zlib = flate2::Decompress::new(true);
+        let rect = read_rectangle(&mut r, &mut zlib).await.unwrap();
+        assert_eq!(rect.encoding_type, EncodingType::DesktopSizePseudo);
+        assert_eq!((rect.dimensions.width, rect.dimensions.height), (1024, 768));
+        assert!(rect.data.is_empty());
+        assert!(r.is_empty());
+    }
+
+    // A refused security handshake is the server's answer, so it is an error
+    // the caller can show. It used to be an assert.
+    #[tokio::test]
+    async fn a_refused_security_handshake_is_an_error() {
+        let (mut server, mut client) = tokio::io::duplex(1024);
+        let serving = tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            server.write_all(b"RFB 003.008\n").await.unwrap();
+            let mut version = [0u8; 12];
+            server.read_exact(&mut version).await.unwrap();
+            server.write_all(&[1, 1]).await.unwrap(); // one type: None
+            assert_eq!(server.read_u8().await.unwrap(), 1);
+            let reason = b"too many viewers";
+            server.write_all(&1u32.to_be_bytes()).await.unwrap();
+            server.write_all(&(reason.len() as u32).to_be_bytes()).await.unwrap();
+            server.write_all(reason).await.unwrap();
+        });
+        let config = VncClientConfig { version: ProtoVersion::Rfb38, shared: true };
+        let err = rfb_handshake(&mut client, &config).await.unwrap_err();
+        assert!(matches!(&err, HandshakeError::Refused(r) if r == "too many viewers"), "{err}");
+        serving.await.unwrap();
     }
 }
